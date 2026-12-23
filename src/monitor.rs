@@ -461,6 +461,8 @@ pub fn daemon(root: &std::path::Path) -> Result<()> {
     }
     let root1 = root.to_path_buf();
     std::thread::spawn(move || disk_guard(root1));
+    let root0 = root.to_path_buf();
+    std::thread::spawn(move || crate::door::serve_all(&root0));
     let root2 = root.to_path_buf();
     std::thread::spawn(move || loop {
         let run = || -> Result<()> {

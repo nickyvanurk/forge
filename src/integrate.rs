@@ -329,8 +329,8 @@ impl Forge {
 
     /// Run a configured build/test action against an exact source tree, at most once.
     ///
-    /// The cache key is the hash of the tree's git id, the action definition and the sandbox
-    /// definition. The action always runs in a clean sandbox created by forge from that tree,
+    /// The cache key is the hash of the tree's git id, the action definition, the sandbox
+    /// definition and the shared caches it runs with. The action always runs in a clean sandbox created by forge from that tree,
     /// never in an agent's own sandbox, so a result can only ever be a real build of its key:
     /// agents cannot plant results for each other. Concurrent identical requests wait for the
     /// one execution.
@@ -360,7 +360,7 @@ impl Forge {
             }
         };
         let mut h = Sha256::new();
-        for part in [repo, name, &tree, &serde_json::to_string(&job)?, &serde_json::to_string(&self.cfg.sandbox)?, &serde_json::to_string(&rc.ro_binds)?, &serde_json::to_string(&rc.env)?, &self.toolchain_fingerprint(&rc.ro_binds)] {
+        for part in [repo, name, &tree, &serde_json::to_string(&job)?, &serde_json::to_string(&self.cfg.sandbox)?, &serde_json::to_string(&rc.ro_binds)?, &serde_json::to_string(&rc.env)?, &self.toolchain_fingerprint(&rc.ro_binds), &serde_json::to_string(&self.latest_cache_gens(repo)?)?] {
             h.update(part.as_bytes());
             h.update([0]);
         }
@@ -493,7 +493,7 @@ impl Forge {
         }
         let log = self.log_path(&format!("cache-{repo}-{}.log", new_id()));
         let upper = self.tmp_path();
-        let env = JobEnv { repo, lowers, upper: upper.clone(), sub_objects: None, caches, limits: Limits::default(), net_host, timeout_secs: 7200, log: log.clone(), bare_workspace: false };
+        let env = JobEnv { repo, lowers, upper: upper.clone(), sub_objects: None, caches, limits: rc.verify_limits.clone(), net_host, timeout_secs: 7200, log: log.clone(), bare_workspace: false };
         let res = self.run_in_job(&env, script);
         let _ = self.trash(&upper);
         let code = res?;

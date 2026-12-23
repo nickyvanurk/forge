@@ -94,6 +94,12 @@ pub struct GlobalConfig {
     pub disk_reserve: String,
     /// Concurrent build/verify/action jobs across the host.
     pub max_parallel_jobs: usize,
+    /// Command that decides when a job may start, for hosts where other programs share the memory:
+    /// it is run with the job's command appended and starts it when its turn comes. `{memory_gb}`
+    /// and `{name}` are filled in. Empty: `max_parallel_jobs` alone decides.
+    pub job_command: Vec<String>,
+    /// Longest a job waits for `job_command` to start it.
+    pub job_wait_secs: u64,
     pub monitor_interval_secs: u64,
     /// Stop (free the RAM of) workspaces with no processes for this long. 0 disables.
     pub idle_stop_secs: u64,
@@ -111,6 +117,8 @@ impl Default for GlobalConfig {
             sandbox: SandboxCfg::default(),
             disk_reserve: "5G".into(),
             max_parallel_jobs: 4,
+            job_command: vec![],
+            job_wait_secs: 1800,
             monitor_interval_secs: 3,
             idle_stop_secs: 0,
             max_layers: 24,
@@ -143,6 +151,8 @@ pub struct JobCfg {
     pub timeout_secs: Option<u64>,
     pub net: Option<String>,
     pub limits: Limits,
+    /// Agents may ask for this job from inside their workspace with `forge job <name>`.
+    pub agents: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -165,6 +175,7 @@ pub struct RepoConfig {
     /// Run in order against the merge result before a protected branch moves. Empty = no gate.
     pub verify: Vec<Step>,
     pub verify_timeout_secs: u64,
+    /// Limits of the verify steps and of `cache warm`, where they differ from a workspace's.
     pub verify_limits: Limits,
     #[serde(rename = "action")]
     pub actions: BTreeMap<String, JobCfg>,

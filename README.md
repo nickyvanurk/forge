@@ -3,8 +3,8 @@
 Run many autonomous coding agents against one large repository, on one machine, without
 paying for a full copy of it per agent.
 
-Git worktrees are the usual way to do this, but every worktree is another full checkout with
-its own dependencies and build output, and nothing stops one agent from touching another's
+Git worktrees are the usual way to do this, but every worktree is another full checkout,
+often with its own dependencies and build output, and nothing stops one agent from touching another's
 files. forge gives each agent a copy-on-write workspace in its own sandbox: they all share one
 checkout and store only what they change.
 
@@ -57,7 +57,39 @@ up a systemd user service that starts at login and restarts if it dies. To keep 
 you are logged out, run `loginctl enable-linger`. `forge daemon` runs it in the foreground.
 
 Workspaces do not depend on the daemon to keep running; it enforces disk quotas, repairs
-state after crashes, stops idle sandboxes and drains the merge queue.
+state after crashes, stops idle sandboxes, answers agents that ask for jobs and drains the merge
+queue.
+
+### Heavy jobs
+
+Fifty agents that each start a 1 GB typecheck at the same moment need 50 GB. Give workspaces a
+limit that fits an agent and its light tools, and let agents ask for the heavy work instead:
+
+```toml
+[limits]                 # repo.toml: what a workspace gets
+memory_max = "800M"
+swap_max = "0"           # with swap, a job that is too big gets slow instead of stopping
+
+[action.typecheck]
+run = "npx tsc --noEmit"
+agents = true            # agents may ask for this one
+limits = { memory_max = "1536M" }
+```
+
+Inside a workspace, `/forge/bin/forge job typecheck` runs it on the current files, uncommitted
+changes included, prints the end of its output and exits with its code. `forge job` alone lists what
+may be asked for. An agent sends a name and nothing else. The job runs in a clean sandbox of its
+own, and agents with the same files share one run. This needs the daemon.
+
+`max_parallel_jobs` limits how many run at once. If other programs on the machine need the same
+memory, let your own queue decide (`config.toml`):
+
+```toml
+job_command = ["/path/to/queue", "{memory_gb}"]   # forge appends the job's command
+job_wait_secs = 900                               # then the job is reported as never started
+```
+
+The queue starts the command it was given when there is room, and exits with its code.
 
 ### When something else merges
 
@@ -135,11 +167,12 @@ run = "ci/test.sh"
 [action.build]
 run = "make -j8"
 outputs = ["build"]                # untracked output directories kept as artifacts
+agents = true                      # agents may ask for it with `forge job build`
 timeout_secs = 3600
 ```
 
 Host-wide settings go in `<root>/config.toml`: `total_memory_max`, `total_cpu_quota`,
-`disk_reserve`, `max_parallel_jobs`, `idle_stop_secs`, `monitor_interval_secs`, `[limits]`,
+`disk_reserve`, `max_parallel_jobs`, `job_command`, `job_wait_secs`, `idle_stop_secs`, `monitor_interval_secs`, `[limits]`,
 `[sandbox]` (`ro_binds`, `env`, `path`, `allow_userns`).
 
 ## Commands
@@ -152,6 +185,7 @@ forge ws checkpoint-rm <ws> <name> | fork <ws> <name> <new>
 forge ws exec <ws> [-t] [-e K=V] [--cwd DIR] [--timeout SECS] -- <cmd>      -t gives it a terminal
 forge submit <ws> [--into branch] [--wait]      forge merge run|list|show
 forge action run <repo> <name> [--rev R | --ws W] [--force]     forge action link <key> <ws> --as <name>
+forge job [<name>]                 inside a workspace: ask for a job
 forge cache warm <repo> [--net] [--fresh] -- <script>
 forge status | events | metrics | doctor | gc | down
 forge daemon [--install | --uninstall]
@@ -172,7 +206,7 @@ the daemon) is Prometheus text.
 | Memory vs. count | A sandbox exists only while started (about 3 MB idle). `stop` or the idle timeout frees it; files stay. |
 | Checkpoints | Idle workspace: the private layer is renamed into the layer store (O(1)). Busy workspace: frozen, private layer copied, thawed. `restore` and `fork` just select a layer stack. |
 | Integration | The agent's repo is never read by the host. git inside the sandbox writes a bundle; the host imports it with full object checking into a quarantine repo, merges with `git merge-tree` (no working tree, no hooks), runs the verify steps in a clean sandbox, then moves the branch by compare-and-swap. |
-| Builds | `action run` keys a build by the git tree id plus the action and sandbox definition and runs it in a clean sandbox built from exactly that tree. Identical requests wait for one execution. Agents cannot write results. |
+| Builds | `action run` keys a build by the git tree id, the action and sandbox definition and the shared caches, and runs it in a clean sandbox built from exactly that tree. Identical requests wait for one execution. Agents cannot write results. |
 | Caches | Shared caches are generations of read-only layers produced by `cache warm`; each workspace mounts them under a private writable layer. |
 | Upkeep | The daemon drops base images nothing uses, packs the hub's loose objects, and trims old events and logs hourly; `forge gc` does the same on demand. Layers a running job has mounted are never collected. |
 | Recovery | Every multi-step operation records intent in SQLite before touching disk; `doctor` (and the daemon) finish or undo interrupted ones, adopt or stop stray units and collect orphans. |
@@ -206,6 +240,9 @@ the daemon) is Prometheus text.
 - **Suspend keeps memory.** `freeze` pauses processes in RAM; `stop` frees RAM and loses
   processes. There is no process checkpoint to disk.
 - **Each workspace copies the git index once** (about 4 MB per 60k tracked files).
+- **A shared job result covers the files, not the outside world.** A job that reads something else
+  (the hub's newest `main`, the network) can be answered with an older result. Do not set `agents`
+  on those.
 - **The verify gate is as strong as what it runs.** Put test and build definitions under
   `protected_paths`. Code merged to a protected branch defines later cache generations.
 - Git LFS and submodules are not handled.

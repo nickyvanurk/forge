@@ -94,7 +94,7 @@ impl Forge {
 
     fn make_ws_dirs(&self, id: &str) -> Result<()> {
         let d = self.ws_dir(id);
-        for s in ["upper", "work", "home", "tmp", "out", "ctl", "art", "caches"] {
+        for s in ["upper", "work", "home", "tmp", "out", "ctl", "art", "caches", "door"] {
             fs::create_dir_all(d.join(s))?;
         }
         Ok(())
@@ -174,7 +174,7 @@ impl Forge {
             let lowers = ws.caches.get(&c.name).cloned().unwrap_or_default();
             overlays.push(Overlay { dest: c.path.clone(), lowers: self.layer_paths(&lowers), upper: cd.join("upper"), work: cd.join("work") });
         }
-        let mut ro = vec![(self.hub(&ws.repo), "/forge/hub".to_string()), (d.join("art"), "/forge/artifacts".to_string())];
+        let mut ro = vec![(self.hub(&ws.repo), "/forge/hub".to_string()), (d.join("art"), "/forge/artifacts".to_string()), (d.join("door"), "/forge/door".to_string())];
         for b in self.cfg.sandbox.ro_binds.iter().chain(rc.ro_binds.iter()) {
             ro.push(parse_bind(b)?);
         }

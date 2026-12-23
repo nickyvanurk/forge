@@ -205,7 +205,10 @@ impl Forge {
                 return Err(e.context(LAYERS_GONE));
             }
         }
-        let _slot = self.job_slot()?;
+        // Jobs that wait for `job_command` take no slot, or a full queue would hold up base images
+        // and with them every new workspace.
+        let turn = (!env.bare_workspace && !self.cfg.job_command.is_empty()).then_some(env.repo);
+        let _slot = if turn.is_none() { Some(self.job_slot()?) } else { None };
         let mut overlays = vec![Overlay { dest: "/workspace".into(), lowers: self.layer_paths(&env.lowers), upper: env.upper.clone(), work: scratch.join("work") }];
         for (i, (c, lowers, upper)) in env.caches.iter().enumerate() {
             let up = match upper {
@@ -238,7 +241,7 @@ impl Forge {
             env: rc.env.clone(),
             log: env.log.clone(),
         };
-        let res = self.run_job(&spec, script, env.timeout_secs);
+        let res = self.run_job(&spec, script, env.timeout_secs, turn);
         // The caller reads what the job wrote: nothing of the job may still be running then.
         // If it cannot be confirmed dead, leave everything for reconcile and report failure.
         self.stop_unit(&spec.unit)?;

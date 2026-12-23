@@ -1,5 +1,6 @@
 //! forge: isolated copy-on-write workspaces for fleets of autonomous coding agents.
 mod config;
+mod door;
 mod initproc;
 mod integrate;
 mod monitor;
@@ -52,6 +53,20 @@ enum Cmd {
     /// Shared, deduplicated build and test actions
     #[command(subcommand)]
     Action(ActionCmd),
+    /// Inside a workspace: ask the host to run a job on the current files. Without a name, list them
+    Job {
+        name: Option<String>,
+        /// Seconds to wait for the result
+        #[arg(long, default_value_t = 7200)]
+        timeout: u64,
+    },
+    /// Marks that a queued job got its turn, then becomes the job
+    #[command(hide = true)]
+    JobStart {
+        started: PathBuf,
+        #[arg(last = true, required = true)]
+        cmd: Vec<String>,
+    },
     /// Shared dependency and build caches
     #[command(subcommand)]
     Cache(CacheCmd),
@@ -255,6 +270,12 @@ fn run_cli(cli: Cli) -> Result<i32> {
             }
             sandbox::holder_main(sock, cmd)?;
             return Ok(0);
+        }
+        Cmd::Job { name, timeout } => return door::ask_main(name, std::time::Duration::from_secs(timeout.max(1))),
+        Cmd::JobStart { started, cmd } => {
+            use std::os::unix::process::CommandExt;
+            std::fs::write(&started, "")?;
+            return Err(std::process::Command::new(&cmd[0]).args(&cmd[1..]).exec().into());
         }
         Cmd::InitProc { listen_fd } => {
             initproc::init_main(listen_fd)?;
@@ -472,7 +493,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
             let t = f.empty_trash();
             println!("removed {n} layer(s), {t} trash item(s)");
         }
-        Cmd::Daemon { .. } | Cmd::Holder { .. } | Cmd::InitProc { .. } => unreachable!(),
+        Cmd::Daemon { .. } | Cmd::Holder { .. } | Cmd::InitProc { .. } | Cmd::Job { .. } | Cmd::JobStart { .. } => unreachable!(),
     }
     Ok(0)
 }

@@ -192,19 +192,76 @@ impl Forge {
     }
 
     /// Run a script to completion in a throwaway sandbox. Returns the exit code; 124 on timeout.
-    pub fn run_job(&self, spec: &Spec, script: &str, timeout_secs: u64) -> Result<i32> {
+    /// With `turn` (the job's name) the configured `job_command` decides when it starts; the time
+    /// it waits is limited apart from the time it runs.
+    pub fn run_job(&self, spec: &Spec, script: &str, timeout_secs: u64, turn: Option<&str>) -> Result<i32> {
         let logf = fs::OpenOptions::new().create(true).append(true).open(&spec.log)?;
-        let mut c = self.systemd_run(spec);
-        c.args(["--wait", "--pipe", "-p", &format!("RuntimeMaxSec={timeout_secs}"), "--"]);
-        c.arg(&self.exe).args(["holder", "--"]);
-        c.args(self.bwrap_argv(spec));
-        c.args(["/bin/sh", "-e", "-c", script]);
+        let mut job = self.systemd_run(spec);
+        job.args(["--wait", "--pipe", "-p", &format!("RuntimeMaxSec={timeout_secs}"), "--"]);
+        job.arg(&self.exe).args(["holder", "--"]);
+        job.args(self.bwrap_argv(spec));
+        job.args(["/bin/sh", "-e", "-c", script]);
+        let started = self.tmp_path();
+        let mut c = match turn {
+            Some(name) if !self.cfg.job_command.is_empty() => {
+                let gb = parse_size(spec.limits.memory_max.as_deref().unwrap_or("8G"))? as f64 / (1u64 << 30) as f64;
+                let mut argv = self.cfg.job_command.iter().map(|a| a.replace("{memory_gb}", &format!("{gb:.2}")).replace("{name}", name));
+                let mut c = Command::new(argv.next().unwrap());
+                c.args(argv).arg(&self.exe).arg("job-start").arg(&started).arg("--");
+                c.arg(job.get_program()).args(job.get_args());
+                c
+            }
+            _ => {
+                fs::write(&started, "")?;
+                job
+            }
+        };
         c.stdin(Stdio::null()).stdout(logf.try_clone()?).stderr(logf);
-        let t0 = std::time::Instant::now();
-        let st = c.status().context("systemd-run")?;
+        // A group of its own, so that giving up reaches the job command and all it started; and
+        // it goes when forge does.
+        c.process_group(0);
+        unsafe {
+            c.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM, 0, 0, 0);
+                Ok(())
+            });
+        }
+        let mut child = c.spawn().with_context(|| format!("run {:?}", c.get_program()))?;
+        let asked = std::time::Instant::now();
+        let mut ran_from = None;
+        let (status, gave_up) = loop {
+            if ran_from.is_none() && started.exists() {
+                ran_from = Some(std::time::Instant::now());
+            }
+            if let Some(st) = child.try_wait()? {
+                break (st, false);
+            }
+            // The unit ends itself at its time limit; the extra minute is for one that cannot.
+            let late = match ran_from {
+                Some(t) => t.elapsed().as_secs() > timeout_secs + 60,
+                None => asked.elapsed().as_secs() >= self.cfg.job_wait_secs,
+            };
+            if late {
+                let group = -(child.id() as i32);
+                unsafe { libc::kill(group, libc::SIGTERM) };
+                let t = std::time::Instant::now();
+                while child.try_wait()?.is_none() && t.elapsed().as_secs() < 5 {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                unsafe { libc::kill(group, libc::SIGKILL) };
+                break (child.wait()?, true);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let did_start = fs::remove_file(&started).is_ok();
         self.apply_slice_limits();
-        let code = st.code().unwrap_or(137);
-        if code != 0 && t0.elapsed().as_secs() >= timeout_secs {
+        if !did_start {
+            let log = fs::read_to_string(&spec.log).unwrap_or_default();
+            bail!("the job never got its turn after {} s: {}", asked.elapsed().as_secs(), log.lines().last().unwrap_or("job_command did not start it"));
+        }
+        let code = status.code().unwrap_or(137);
+        let ran = ran_from.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+        if gave_up || (code != 0 && ran >= timeout_secs) {
             return Ok(124);
         }
         Ok(code)
