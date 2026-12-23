@@ -95,14 +95,18 @@ pub struct GlobalConfig {
     /// Concurrent build/verify/action jobs across the host.
     pub max_parallel_jobs: usize,
     /// Command that decides when a job may start, for hosts where other programs share the memory:
-    /// it is run with the job's command appended and starts it when its turn comes. `{memory_gb}`
-    /// and `{name}` are filled in. Empty: `max_parallel_jobs` alone decides.
+    /// it is run with the job's command appended and starts it when its turn comes. `{memory_gb}`,
+    /// `{name}` (the repository) and `{cgroup}` (where the job's own memory is counted, once it
+    /// runs) are filled in. Empty: `max_parallel_jobs` alone decides.
     pub job_command: Vec<String>,
     /// Longest a job waits for `job_command` to start it.
     pub job_wait_secs: u64,
     pub monitor_interval_secs: u64,
     /// Stop (free the RAM of) workspaces with no processes for this long. 0 disables.
     pub idle_stop_secs: u64,
+    /// Move the memory of workspaces that have done next to nothing for this long to swap. Their
+    /// processes keep running and take back what they touch. 0 disables.
+    pub sleep_after_secs: u64,
     /// Longest overlay stack before forge refuses to add layers.
     pub max_layers: usize,
 }
@@ -121,6 +125,7 @@ impl Default for GlobalConfig {
             job_wait_secs: 1800,
             monitor_interval_secs: 3,
             idle_stop_secs: 0,
+            sleep_after_secs: 0,
             max_layers: 24,
         }
     }
@@ -132,6 +137,22 @@ pub struct CacheCfg {
     pub name: String,
     /// Absolute path inside the sandbox, e.g. "/home/agent/.cargo/registry" or "/workspace/target".
     pub path: String,
+    /// Script that fills the cache from empty at the default branch. The daemon runs it when the
+    /// files in `when` change there; with no `when`, when the branch has moved, at most once in
+    /// `every_secs`.
+    #[serde(default)]
+    pub fill: Option<String>,
+    #[serde(default)]
+    pub when: Vec<String>,
+    #[serde(default)]
+    pub every_secs: u64,
+    /// "host" lets `fill` use the network.
+    #[serde(default)]
+    pub net: Option<String>,
+    /// The cache makes jobs faster but never changes their result: refilling it leaves the
+    /// results of earlier jobs valid.
+    #[serde(default)]
+    pub hint: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

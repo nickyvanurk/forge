@@ -158,7 +158,15 @@ pub fn serve_all(root: &Path) {
 
 /// `forge job`, run by the agent. Exits with the job's own code.
 pub fn ask_main(job: Option<String>, timeout: Duration) -> Result<i32> {
-    let s = UnixStream::connect(DOOR).context("cannot reach forge on the host: this works only inside a workspace, while the forge daemon runs")?;
+    // The daemon finds a new workspace within a second or two, and may be restarting.
+    let t0 = Instant::now();
+    let s = loop {
+        match UnixStream::connect(DOOR) {
+            Err(_) if t0.elapsed() < Duration::from_secs(8) => std::thread::sleep(Duration::from_millis(100)),
+            r => break r,
+        }
+    };
+    let s = s.context("cannot reach forge on the host: this works only inside a workspace, while the forge daemon runs")?;
     let mut line = serde_json::to_vec(&Ask { job: job.clone().unwrap_or_default() })?;
     line.push(b'\n');
     (&s).write_all(&line)?;

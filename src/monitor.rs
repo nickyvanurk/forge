@@ -21,9 +21,18 @@ pub struct WsStats {
     pub oom_kills: u64,
 }
 
+/// How long a workspace has been doing next to nothing.
+struct Quiet {
+    cpu: u64,
+    at: std::time::Instant,
+    since: std::time::Instant,
+    asleep: bool,
+}
+
 /// What the enforcement loop remembers between passes.
 #[derive(Default)]
 pub struct TickState {
+    quiet: std::collections::HashMap<String, Quiet>,
     oom: HashMap<String, u64>,
     measured: HashMap<String, i64>,
     was_low: bool,
@@ -32,6 +41,12 @@ pub struct TickState {
 #[derive(Debug, Default, Serialize)]
 pub struct Report {
     pub fixed: Vec<String>,
+}
+
+/// Bytes a cgroup holds that are not a droppable copy of files.
+pub fn memory_of(cg: &std::path::Path) -> u64 {
+    let stat = cg.join("memory.stat");
+    read_kv(&stat, "anon") + read_kv(&stat, "shmem")
 }
 
 fn read_u64(p: &std::path::Path) -> u64 {
@@ -259,6 +274,7 @@ impl Forge {
         let (low, free) = fs_low(&self.root, reserve)?;
         let all = self.ws_list()?;
         st.measured.retain(|id, _| all.iter().any(|w| &w.id == id));
+        st.quiet.retain(|id, _| all.iter().any(|w| &w.id == id));
         for w in all {
             let unit = self.ws_unit(&w.id);
             let active = self.unit_active(&unit);
@@ -303,6 +319,9 @@ impl Forge {
             let prev = st.oom.insert(w.id.clone(), stats.oom_kills).unwrap_or(0);
             if stats.oom_kills > prev {
                 self.event("warn", &w.id, "ws.oom", &format!("{} process(es) killed at the memory limit", stats.oom_kills - prev));
+            }
+            if self.cfg.sleep_after_secs > 0 && w.state == "running" {
+                self.sleep_check(&w, &unit, st);
             }
             if self.cfg.idle_stop_secs > 0 && w.state == "running" {
                 self.idle_check(&w)?;
@@ -360,6 +379,27 @@ impl Forge {
             done.push(format!("removed {old} log file(s) older than 14 days"));
         }
         Ok(done)
+    }
+
+    /// A workspace whose processes used under 2% of one core since `sleep_after_secs` ago is
+    /// waiting (for a model, a job, a person): its memory goes to swap, once per quiet spell.
+    fn sleep_check(&self, w: &Ws, unit: &str, st: &mut TickState) {
+        let used = read_kv(&self.cgroup(unit).join("cpu.stat"), "usage_usec");
+        let now = std::time::Instant::now();
+        let q = st.quiet.entry(w.id.clone()).or_insert(Quiet { cpu: used, at: now, since: now, asleep: false });
+        let busy = used < q.cpu || (used - q.cpu) as f64 > now.duration_since(q.at).as_micros() as f64 * 0.02;
+        (q.cpu, q.at) = (used, now);
+        if busy {
+            (q.since, q.asleep) = (now, false);
+        } else if !q.asleep && now.duration_since(q.since).as_secs() >= self.cfg.sleep_after_secs {
+            q.asleep = true;
+            if memory_of(&self.cgroup(unit)) > 8 << 20 {
+                match self.send_to_swap(unit) {
+                    Ok(freed) => self.event("info", &w.id, "ws.sleep", &format!("{} moved to swap", human(freed))),
+                    Err(e) => self.event("warn", &w.id, "ws.sleep", &format!("{e:#}")),
+                }
+            }
+        }
     }
 
     fn idle_check(&self, w: &Ws) -> Result<()> {
@@ -481,6 +521,45 @@ pub fn daemon(root: &std::path::Path) -> Result<()> {
             eprintln!("merge runner: {e:#}");
         }
         std::thread::sleep(std::time::Duration::from_secs(1));
+    });
+    let root4 = root.to_path_buf();
+    std::thread::spawn(move || {
+        // A fill that failed is tried again after ten minutes, or when its inputs change.
+        let failed = std::cell::RefCell::new(std::collections::HashMap::<(String, String), (String, std::time::Instant)>::new());
+        loop {
+            let run = || -> Result<()> {
+                let f = Forge::open(&root4)?;
+                let repos: Vec<String> = {
+                    let mut st = f.db.prepare("SELECT name FROM repos")?;
+                    let v = st.query_map([], |r| r.get(0))?.collect::<Result<Vec<_>, _>>()?;
+                    v
+                };
+                for r in repos {
+                    if !f.repo_cfg(&r)?.caches.iter().any(|c| c.fill.is_some()) {
+                        continue;
+                    }
+                    f.repo_follow(&r)?;
+                    // Marked as failed while it is tried; a success makes the mark moot.
+                    let skip = |cache: &str, stamp: &str| {
+                        let mut m = failed.borrow_mut();
+                        let k = (r.clone(), cache.to_string());
+                        if m.get(&k).is_some_and(|(s, t)| s == stamp && t.elapsed().as_secs() < 600) {
+                            return true;
+                        }
+                        m.insert(k, (stamp.to_string(), std::time::Instant::now()));
+                        false
+                    };
+                    if let Err(e) = f.cache_fill(&r, false, &skip) {
+                        f.event("error", "", "cache.fill", &format!("{r}: {e:#}"));
+                    }
+                }
+                Ok(())
+            };
+            if let Err(e) = run() {
+                eprintln!("cache filler: {e:#}");
+            }
+            std::thread::sleep(std::time::Duration::from_secs(20));
+        }
     });
     let root3 = root.to_path_buf();
     std::thread::spawn(move || {

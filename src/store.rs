@@ -64,7 +64,7 @@ impl Forge {
         // Create or upgrade the schema once: the version is read again under the write lock, so
         // concurrent first opens cannot collide.
         let version = |c: &Connection| c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0));
-        if version(&db)? < 2 {
+        if version(&db)? < 3 {
             let tx = rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Immediate)?;
             let ver = version(&tx)?;
             if ver < 1 {
@@ -72,6 +72,9 @@ impl Forge {
             }
             if ver < 2 {
                 tx.execute_batch("ALTER TABLE submissions ADD COLUMN onto TEXT NOT NULL DEFAULT ''; PRAGMA user_version = 2;")?;
+            }
+            if ver < 3 {
+                tx.execute_batch("ALTER TABLE cache_gens ADD COLUMN stamp TEXT NOT NULL DEFAULT ''; PRAGMA user_version = 3;")?;
             }
             tx.commit()?;
         }

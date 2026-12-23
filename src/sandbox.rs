@@ -205,7 +205,7 @@ impl Forge {
         let mut c = match turn {
             Some(name) if !self.cfg.job_command.is_empty() => {
                 let gb = parse_size(spec.limits.memory_max.as_deref().unwrap_or("8G"))? as f64 / (1u64 << 30) as f64;
-                let mut argv = self.cfg.job_command.iter().map(|a| a.replace("{memory_gb}", &format!("{gb:.2}")).replace("{name}", name));
+                let mut argv = self.cfg.job_command.iter().map(|a| a.replace("{memory_gb}", &format!("{gb:.2}")).replace("{name}", name).replace("{cgroup}", &self.cgroup(&spec.unit).to_string_lossy()));
                 let mut c = Command::new(argv.next().unwrap());
                 c.args(argv).arg(&self.exe).arg("job-start").arg(&started).arg("--");
                 c.arg(job.get_program()).args(job.get_args());
@@ -314,6 +314,20 @@ impl Forge {
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    /// Move what a unit has in memory to swap, without stopping it. Its own swap limit is lifted
+    /// only while this runs, so a workspace without swap still cannot outgrow its memory limit.
+    pub fn send_to_swap(&self, unit: &str) -> Result<u64> {
+        let cg = self.cgroup(unit);
+        let held = || crate::monitor::memory_of(&cg);
+        let before = held();
+        let limit = fs::read_to_string(cg.join("memory.swap.max"))?;
+        fs::write(cg.join("memory.swap.max"), "max")?;
+        // Asking for more than there is ends in "try again" once nothing is left: not an error.
+        let _ = fs::write(cg.join("memory.reclaim"), format!("{before} swappiness=200")).or_else(|_| fs::write(cg.join("memory.reclaim"), before.to_string()));
+        fs::write(cg.join("memory.swap.max"), limit.trim())?;
+        Ok(before.saturating_sub(held()))
     }
 
     /// The cgroup of the slice that holds every unit of this store.

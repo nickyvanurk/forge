@@ -12,6 +12,14 @@ impl Drop for Daemon {
     }
 }
 
+fn until(what: &str, secs: u64, mut ok: impl FnMut() -> bool) {
+    let t0 = Instant::now();
+    while !ok() {
+        assert!(t0.elapsed() < Duration::from_secs(secs), "not within {secs} s: {what}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
 fn daemon(t: &T, ws: &str) -> Daemon {
     let d = Daemon(t.cmd(&["daemon"]).spawn().unwrap());
     let t0 = Instant::now();
@@ -20,6 +28,10 @@ fn daemon(t: &T, ws: &str) -> Daemon {
         std::thread::sleep(Duration::from_millis(100));
     }
     d
+}
+
+fn daemon_only(t: &T) -> Daemon {
+    Daemon(t.cmd(&["daemon"]).spawn().unwrap())
 }
 
 const JOBS: &str = "[action.check]\nrun = \"echo checking; cat lib/f0.txt; ! grep -q bad lib/f0.txt || exit 3\"\nagents = true\n[action.private]\nrun = \"true\"\n";
@@ -49,6 +61,10 @@ fn an_agent_asks_for_the_jobs_it_may_and_no_others() {
     // Neither the socket nor its directory can be replaced from inside.
     assert_ne!(t.sh("a", "rm -f /forge/door/sock").0, 0);
     assert_ne!(t.sh("a", "touch /forge/door/x").0, 0);
+
+    // A workspace made a moment ago can ask at once.
+    t.create("fresh");
+    assert_eq!(t.sh_ok("fresh", "/forge/bin/forge job"), "check");
 
     // A restarted daemon answers in sandboxes that were running all along.
     drop(d);
@@ -86,8 +102,8 @@ fn a_job_waits_for_the_hosts_queue_but_never_for_good() {
     let t = T::new("jobs-queue");
     t.set_repo_cfg(&format!("limits.memory_max = \"1536M\"\n{JOBS}"));
     let (seen, open) = (t.root.join("seen"), t.root.join("open"));
-    let queue = format!("echo \\\"$1 $2\\\" >> {}; while ! test -e {}; do sleep 0.1; done; shift 2; exec \\\"$@\\\"", seen.display(), open.display());
-    t.set_cfg(&format!("max_parallel_jobs = 1\njob_wait_secs = 4\njob_command = [\"/bin/sh\", \"-c\", \"{queue}\", \"queue\", \"{{memory_gb}}\", \"{{name}}\"]\n"));
+    let queue = format!("echo \\\"$1 $2 $3\\\" >> {}; while ! test -e {}; do sleep 0.1; done; shift 3; exec \\\"$@\\\"", seen.display(), open.display());
+    t.set_cfg(&format!("max_parallel_jobs = 1\njob_wait_secs = 4\njob_command = [\"/bin/sh\", \"-c\", \"{queue}\", \"queue\", \"{{memory_gb}}\", \"{{name}}\", \"{{cgroup}}\"]\n"));
 
     std::thread::scope(|s| {
         let waiting = s.spawn(|| t.fail(&["action", "run", "r", "check"]));
@@ -102,7 +118,8 @@ fn a_job_waits_for_the_hosts_queue_but_never_for_good() {
         assert!(!waiting.is_finished(), "creating the workspace waited for the queue");
         assert!(waiting.join().unwrap().contains("never got its turn"));
     });
-    assert_eq!(std::fs::read_to_string(&seen).unwrap().trim(), "1.50 r");
+    let asked = std::fs::read_to_string(&seen).unwrap();
+    assert!(asked.starts_with("1.50 r /sys/fs/cgroup/"), "{asked}");
 
     std::fs::write(&open, "").unwrap();
     t.ok(&["action", "run", "r", "check"]);
@@ -133,4 +150,73 @@ fn new_shared_packages_make_old_results_stale() {
     t.ok(&["cache", "warm", "r", "--fresh", "--", "echo two > build/version"]);
     let after = check();
     assert!(!after.0 && after.1.contains("two"), "an old result was served for new packages: {after:?}");
+}
+
+#[test]
+fn caches_refill_themselves_when_what_they_are_made_from_changes() {
+    let t = T::new("jobs-fill");
+    t.set_repo_cfg(
+        "merge = \"external\"\n[[cache]]\nname = \"deps\"\npath = \"/workspace/build\"\nfill = \"cp README build/version\"\nwhen = [\"README\"]\n\
+         [[cache]]\nname = \"speed\"\npath = \"/home/agent/speed\"\nfill = \"cat build/version lib/f0.txt > ~/speed/seen\"\nhint = true\n\
+         [[verify]]\nname = \"deps\"\nrun = \"cmp README build/version\"\n[action.check]\nrun = \"cat build/version\"\n",
+    );
+    t.create("a");
+    let d = daemon_only(&t);
+    let peek = |f: &str| {
+        t.ok(&["ws", "stop", "a"]);
+        t.sh("a", &format!("cat {f}")).1
+    };
+    until("the first fill", 30, || peek("~/speed/seen").contains("hello\nfile 0"));
+    let run = || serde_json::from_str::<serde_json::Value>(&t.ok(&["--json", "action", "run", "r", "check", "--ws", "a"])).unwrap()["cached"].as_bool().unwrap();
+    assert!(!run());
+
+    // A commit that touches no input refills only the cache that follows the branch, and
+    // results stay valid because that one is a hint.
+    std::fs::write(t.src.join("lib/f0.txt"), "changed\n").unwrap();
+    git(&t.src, &["commit", "-qam", "code"]);
+    until("the hint follows main", 40, || peek("~/speed/seen").contains("changed"));
+    assert!(run(), "a refilled hint made a valid result stale");
+    drop(d);
+
+    // The input changes while no daemon runs: the merge fills it before it verifies.
+    std::fs::write(t.src.join("README"), "new packages\n").unwrap();
+    git(&t.src, &["commit", "-qam", "packages"]);
+    t.sh_ok("a", "echo x > new.txt; git add new.txt; git commit -qm work");
+    let o = t.ok(&["--json", "submit", "a", "--wait"]);
+    assert!(o.contains("\"ready\""), "{o}");
+    assert!(!run(), "a result of the old packages was served");
+
+    // A fill that fails says so and leaves the last good one in place.
+    let cfg = std::fs::read_to_string(t.root.join("repos/r/repo.toml")).unwrap();
+    t.set_repo_cfg(&cfg.replace("cp README build/version", "exit 9"));
+    let _d = daemon_only(&t);
+    until("the failure is reported", 30, || t.ok(&["events", "-n", "50"]).contains("fill cache deps"));
+    assert_eq!(peek("build/version"), "new packages");
+}
+
+#[test]
+fn a_quiet_workspace_gives_its_memory_back_and_goes_on() {
+    if std::fs::read_to_string("/proc/swaps").unwrap().lines().count() < 2 {
+        return; // nowhere to move memory to
+    }
+    let t = T::new("jobs-sleep");
+    t.set_repo_cfg("limits.memory_max = \"200M\"\nlimits.swap_max = \"0\"\n");
+    t.set_cfg("sleep_after_secs = 3\nmonitor_interval_secs = 1\n");
+    t.create("a");
+    let _d = daemon_only(&t);
+    let anon = || -> u64 {
+        let v: serde_json::Value = serde_json::from_str(&t.ok(&["ws", "show", "a"])).unwrap();
+        let id = v["workspace"]["id"].as_str().unwrap().to_string();
+        let o = std::process::Command::new("find").args(["/sys/fs/cgroup/user.slice", "-path", &format!("*w-{id}*/memory.stat")]).output().unwrap();
+        let p = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        std::fs::read_to_string(p).unwrap().lines().find_map(|l| l.strip_prefix("anon ").map(|n| n.parse().unwrap())).unwrap()
+    };
+    // Real content, so that it is really kept: the sum is checked after waking up.
+    t.sh_ok("a", "cat > /tmp/hold.py <<'P'\nimport os,time\nb=os.urandom(1<<20)*100\ns=sum(b[::4096])\nopen('/tmp/up','w').close()\nwhile not os.path.exists('/tmp/go'): time.sleep(.2)\nopen('/tmp/ok','w').write(str(s==sum(b[::4096])))\nP\nsetsid python3 /tmp/hold.py >/dev/null 2>&1 & while ! test -e /tmp/up; do sleep .1; done");
+    assert!(anon() > 90 << 20);
+    until("it sleeps", 20, || anon() < 20 << 20);
+    t.sh_ok("a", "touch /tmp/go; while ! test -s /tmp/ok; do sleep .1; done");
+    assert_eq!(t.sh_ok("a", "cat /tmp/ok"), "True");
+    // The limit was lifted only for the move: too much memory still ends in a kill, not in swap.
+    assert_ne!(t.sh("a", "python3 -c \"b=bytearray(400<<20); print(len(b))\"").0, 0);
 }

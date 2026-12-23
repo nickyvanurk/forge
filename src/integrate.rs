@@ -198,6 +198,11 @@ impl Forge {
         }
         let rc = self.repo_cfg(&s.repo)?;
         self.repo_follow(&s.repo)?;
+        // The verify steps should meet the packages of the newest target, not of an older one.
+        // If that fails they still run, and tell what is missing.
+        if let Err(e) = self.cache_fill(&s.repo, true, &|_, _| false) {
+            self.event("error", "", "cache.fill", &format!("{}: {e:#}", s.repo));
+        }
         for _attempt in 0..5 {
             let tip = run_out(git(&hub).args(["rev-parse", "--verify", &format!("refs/heads/{}", s.target)]))?;
             let is_anc = |a: &str, b: &str| git(&sub).args(["merge-base", "--is-ancestor", a, b]).output().map(|o| o.status.success()).unwrap_or(false);
@@ -359,8 +364,10 @@ impl Forge {
                 let _ = f.trash(&f.sub_dir(sid));
             }
         };
+        let mut gens = self.latest_cache_gens(repo)?;
+        gens.retain(|n, _| !rc.caches.iter().any(|c| c.hint && &c.name == n));
         let mut h = Sha256::new();
-        for part in [repo, name, &tree, &serde_json::to_string(&job)?, &serde_json::to_string(&self.cfg.sandbox)?, &serde_json::to_string(&rc.ro_binds)?, &serde_json::to_string(&rc.env)?, &self.toolchain_fingerprint(&rc.ro_binds), &serde_json::to_string(&self.latest_cache_gens(repo)?)?] {
+        for part in [repo, name, &tree, &serde_json::to_string(&job)?, &serde_json::to_string(&self.cfg.sandbox)?, &serde_json::to_string(&rc.ro_binds)?, &serde_json::to_string(&rc.env)?, &self.toolchain_fingerprint(&rc.ro_binds), &serde_json::to_string(&gens)?] {
             h.update(part.as_bytes());
             h.update([0]);
         }
@@ -467,6 +474,59 @@ impl Forge {
     /// job sandbox whose cache mounts write into fresh layers. Workspaces mount generations
     /// read-only underneath a private writable layer: they all benefit, none can alter them.
     pub fn cache_warm(&self, repo: &str, rev: Option<&str>, script: &str, net_host: bool, fresh: bool) -> Result<Vec<(String, i64)>> {
+        self.cache_generation(repo, rev, script, net_host, fresh, None)
+    }
+
+    /// Refill the caches whose `fill` is due at the default branch, in the order they are
+    /// configured. `inputs_only` leaves out those without `when`: they only save time.
+    /// Every due cache is tried; the first error is returned.
+    pub fn cache_fill(&self, repo: &str, inputs_only: bool, skip: &dyn Fn(&str, &str) -> bool) -> Result<Vec<(String, i64)>> {
+        let (mut done, mut failed) = (vec![], None);
+        for c in self.repo_cfg(repo)?.caches {
+            let Some(fill) = &c.fill else { continue };
+            if inputs_only && c.when.is_empty() {
+                continue;
+            }
+            let stamp = self.cache_stamp(repo, &c)?;
+            if !self.cache_due(repo, &c, &stamp)? || skip(&c.name, &stamp) {
+                continue;
+            }
+            match self.cache_generation(repo, None, fill, c.net.as_deref() == Some("host"), true, Some(&c)) {
+                Ok(v) => done.extend(v),
+                Err(e) => failed = failed.or(Some(e.context(format!("fill cache {}", c.name)))),
+            }
+        }
+        failed.map_or(Ok(done), Err)
+    }
+
+    /// What a cache's content was made from: its script, and its input files (or the commit).
+    fn cache_stamp(&self, repo: &str, c: &crate::config::CacheCfg) -> Result<String> {
+        let commit = self.rev(repo, &self.default_branch(repo)?)?;
+        let mut h = Sha256::new();
+        h.update(serde_json::to_string(c)?);
+        if c.when.is_empty() {
+            h.update(&commit);
+        }
+        for p in &c.when {
+            let id = git(&self.hub(repo)).args(["rev-parse", "--verify", "--quiet", "--end-of-options", &format!("{commit}:{p}")]).output()?;
+            h.update(p);
+            h.update([0]);
+            h.update(&id.stdout);
+        }
+        Ok(h.finalize().iter().take(16).map(|b| format!("{b:02x}")).collect())
+    }
+
+    fn cache_due(&self, repo: &str, c: &crate::config::CacheCfg, stamp: &str) -> Result<bool> {
+        let last: Option<(String, i64)> =
+            self.db.query_row("SELECT stamp, created FROM cache_gens WHERE repo=?1 AND cache=?2 ORDER BY gen DESC LIMIT 1", params![repo, c.name], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        Ok(match last {
+            Some((s, at)) => s != stamp && (!c.when.is_empty() || now() - at >= c.every_secs as i64),
+            None => true,
+        })
+    }
+
+    /// Produce a generation of every cache, or of `only` one with the others as they are.
+    fn cache_generation(&self, repo: &str, rev: Option<&str>, script: &str, net_host: bool, fresh: bool, only: Option<&crate::config::CacheCfg>) -> Result<Vec<(String, i64)>> {
         let rc = self.repo_cfg(repo)?;
         if rc.caches.is_empty() {
             bail!("repo {repo} defines no caches");
@@ -478,11 +538,26 @@ impl Forge {
             None => self.default_branch(repo)?,
         };
         let commit = self.rev(repo, &rev)?;
+        let stamp = match only {
+            Some(c) => {
+                let s = self.cache_stamp(repo, c)?;
+                if !self.cache_due(repo, c, &s)? {
+                    return Ok(vec![]); // someone else filled it while this waited for the lock
+                }
+                s
+            }
+            None => String::new(),
+        };
         let lowers = self.ensure_base(repo, &commit)?;
-        let current = if fresh { Default::default() } else { self.latest_cache_gens(repo)? };
+        let latest = self.latest_cache_gens(repo)?;
+        let current = if fresh { Default::default() } else { latest.clone() };
         let mut caches = vec![];
         let mut new_layers = vec![];
         for c in &rc.caches {
+            if only.is_some_and(|o| o.name != c.name) {
+                caches.push((c.clone(), latest.get(&c.name).cloned().unwrap_or_default(), None));
+                continue;
+            }
             let prev: Vec<String> = current.get(&c.name).cloned().unwrap_or_default();
             if prev.len() + 1 > self.cfg.max_layers {
                 bail!("cache {} has {} layers; rebuild it with --fresh", c.name, prev.len());
@@ -511,7 +586,7 @@ impl Forge {
             stack.push(layer);
             Forge::assert_layers(&tx, &stack)?;
             let gen: i64 = tx.query_row("SELECT coalesce(max(gen), 0) + 1 FROM cache_gens WHERE repo=?1 AND cache=?2", params![repo, name], |r| r.get(0))?;
-            tx.execute("INSERT INTO cache_gens(repo, cache, gen, layers, created) VALUES(?1,?2,?3,?4,?5)", params![repo, name, gen, serde_json::to_string(&stack)?, now()])?;
+            tx.execute("INSERT INTO cache_gens(repo, cache, gen, layers, created, stamp) VALUES(?1,?2,?3,?4,?5,?6)", params![repo, name, gen, serde_json::to_string(&stack)?, now(), stamp])?;
             // Keep the two newest generations; older ones stay alive only while a workspace still mounts them.
             tx.execute("DELETE FROM cache_gens WHERE repo=?1 AND cache=?2 AND gen < ?3", params![repo, name, gen - 1])?;
             out.push((name, gen));

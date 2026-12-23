@@ -89,7 +89,33 @@ job_command = ["/path/to/queue", "{memory_gb}"]   # forge appends the job's comm
 job_wait_secs = 900                               # then the job is reported as never started
 ```
 
-The queue starts the command it was given when there is room, and exits with its code.
+The queue starts the command it was given when there is room, and exits with its code. The job
+runs in forge's own unit, not below the queue: `{cgroup}` is where the queue can see its memory.
+
+Agents spend much of their time waiting. `sleep_after_secs = 20` (`config.toml`) moves the memory of
+a workspace that has gone quiet to swap. Nothing is paused; what it touches comes back.
+
+### Shared caches that fill themselves
+
+```toml
+[[cache]]
+name = "node_modules"
+path = "/workspace/node_modules"
+fill = "npm ci"
+when = ["package-lock.json"]     # refill when this changes on the default branch
+net = "host"
+
+[[cache]]
+name = "typecheck"
+path = "/home/agent/.typecheck"
+fill = "npx tsc --noEmit --incremental --tsBuildInfoFile ~/.typecheck/info"
+every_secs = 900                 # no `when`: follows the branch, at most this often
+hint = true                      # only saves time: earlier job results stay valid
+```
+
+The daemon fills them; a merge first refills those whose `when` files changed. Running workspaces
+keep the generation they started with. A job always gets the newest, so a branch that changes
+`package-lock.json` itself is still checked against the packages of the default branch.
 
 ### When something else merges
 
@@ -172,7 +198,7 @@ timeout_secs = 3600
 ```
 
 Host-wide settings go in `<root>/config.toml`: `total_memory_max`, `total_cpu_quota`,
-`disk_reserve`, `max_parallel_jobs`, `job_command`, `job_wait_secs`, `idle_stop_secs`, `monitor_interval_secs`, `[limits]`,
+`disk_reserve`, `max_parallel_jobs`, `job_command`, `job_wait_secs`, `idle_stop_secs`, `sleep_after_secs`, `monitor_interval_secs`, `[limits]`,
 `[sandbox]` (`ro_binds`, `env`, `path`, `allow_userns`).
 
 ## Commands
@@ -207,7 +233,7 @@ the daemon) is Prometheus text.
 | Checkpoints | Idle workspace: the private layer is renamed into the layer store (O(1)). Busy workspace: frozen, private layer copied, thawed. `restore` and `fork` just select a layer stack. |
 | Integration | The agent's repo is never read by the host. git inside the sandbox writes a bundle; the host imports it with full object checking into a quarantine repo, merges with `git merge-tree` (no working tree, no hooks), runs the verify steps in a clean sandbox, then moves the branch by compare-and-swap. |
 | Builds | `action run` keys a build by the git tree id, the action and sandbox definition and the shared caches, and runs it in a clean sandbox built from exactly that tree. Identical requests wait for one execution. Agents cannot write results. |
-| Caches | Shared caches are generations of read-only layers produced by `cache warm`; each workspace mounts them under a private writable layer. |
+| Caches | Shared caches are generations of read-only layers produced by a cache's `fill` or by `cache warm`; each workspace mounts them under a private writable layer. |
 | Upkeep | The daemon drops base images nothing uses, packs the hub's loose objects, and trims old events and logs hourly; `forge gc` does the same on demand. Layers a running job has mounted are never collected. |
 | Recovery | Every multi-step operation records intent in SQLite before touching disk; `doctor` (and the daemon) finish or undo interrupted ones, adopt or stop stray units and collect orphans. |
 
