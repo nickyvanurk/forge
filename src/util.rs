@@ -543,3 +543,12 @@ pub fn safe_join(base: &Path, rel: &str) -> Result<PathBuf> {
     }
     Ok(p)
 }
+
+/// Calls `f` with a short name for `path`. A unix socket address holds at most 107 bytes, which a
+/// store in a deep directory exceeds, so the socket is reached through its open parent directory.
+pub fn with_short_path<T>(path: &Path, f: impl FnOnce(&Path) -> std::io::Result<T>) -> std::io::Result<T> {
+    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return f(path) };
+    let dir = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_DIRECTORY).open(dir)?;
+    f(&Path::new("/proc/self/fd").join(dir.as_raw_fd().to_string()).join(name))
+}

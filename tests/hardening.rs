@@ -163,3 +163,11 @@ fn checkpoints_can_be_removed_and_their_layers_reclaimed() {
     t.ok(&["gc", "--grace", "0"]);
     assert_eq!(std::fs::read_dir(t.root.join("l")).unwrap().count(), 1, "only the base image should remain");
 }
+
+#[test]
+fn a_store_in_a_deep_directory_works() {
+    let t = T::new(&format!("hard-deep-root-{}", "x".repeat(120)));
+    t.create("a");
+    assert_eq!(t.sh_ok("a", "echo hi > f && cat f"), "hi");
+    assert_eq!(t.state("a"), "running");
+}

@@ -337,7 +337,7 @@ fn read_resp(s: &UnixStream) -> Result<Resp> {
 }
 
 pub fn status(sock: &Path) -> Result<u32> {
-    let s = UnixStream::connect(sock)?;
+    let s = crate::util::with_short_path(sock, |p| UnixStream::connect(p))?;
     s.set_read_timeout(Some(Duration::from_secs(5)))?;
     s.set_write_timeout(Some(Duration::from_secs(5)))?;
     send_frame(&s, &serde_json::to_vec(&Req { op: "status".into(), ..Default::default() })?, &[])?;
@@ -350,7 +350,7 @@ pub fn status(sock: &Path) -> Result<u32> {
 /// with that error (the command is killed as soon as its workspace runs again).
 #[allow(clippy::too_many_arguments)]
 pub fn exec(sock: &Path, argv: &[String], env: &BTreeMap<String, String>, cwd: &str, fds: [RawFd; 3], timeout: Option<Duration>, forward_signals: bool, tty: bool, blocked: &dyn Fn() -> Option<String>) -> Result<i32> {
-    let s = UnixStream::connect(sock).with_context(|| format!("connect {}", sock.display()))?;
+    let s = crate::util::with_short_path(sock, |p| UnixStream::connect(p)).with_context(|| format!("connect {}", sock.display()))?;
     let req = Req { op: "exec".into(), argv: argv.to_vec(), env: env.clone(), cwd: cwd.into(), sig: 0, tty };
     send_frame(&s, &serde_json::to_vec(&req)?, &fds)?;
     s.set_read_timeout(Some(Duration::from_secs(15)))?;

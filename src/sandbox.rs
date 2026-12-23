@@ -318,7 +318,7 @@ pub fn holder_main(sock: Option<PathBuf>, cmd: Vec<String>) -> Result<()> {
         let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
         if let Some(sock) = &sock {
             let _ = fs::remove_file(sock);
-            let l = std::os::unix::net::UnixListener::bind(sock).with_context(|| format!("bind {}", sock.display()))?;
+            let l = with_short_path(sock, |p| std::os::unix::net::UnixListener::bind(p)).with_context(|| format!("bind {}", sock.display()))?;
             fs::set_permissions(sock, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
             let fd = l.as_raw_fd();
             let tmp = libc::fcntl(fd, libc::F_DUPFD, 10);
