@@ -149,6 +149,11 @@ pub struct CacheCfg {
     /// "host" lets `fill` use the network.
     #[serde(default)]
     pub net: Option<String>,
+    /// Work whose `when` files differ from the default branch's gets a copy filled from its own
+    /// versions of them. That runs `fill` on input an agent wrote, with this cache's `net`: leave
+    /// it off where workspaces have no network and must not get any.
+    #[serde(default)]
+    pub branches: bool,
     /// The cache makes jobs faster but never changes their result: refilling it leaves the
     /// results of earlier jobs valid.
     #[serde(default)]

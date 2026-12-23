@@ -3,6 +3,7 @@ mod config;
 mod door;
 mod initproc;
 mod integrate;
+mod link;
 mod monitor;
 mod repo;
 mod sandbox;
@@ -60,6 +61,18 @@ enum Cmd {
         #[arg(long, default_value_t = 7200)]
         timeout: u64,
     },
+    /// Reach a server inside a workspace from this computer. Prints the address, serves until stopped
+    Link {
+        ws: String,
+        /// Port the server listens on inside the workspace
+        port: u16,
+        /// Address on this computer; port 0 picks a free one
+        #[arg(long, default_value = "127.0.0.1:0")]
+        listen: String,
+    },
+    /// The workspace's end of `link`
+    #[command(hide = true)]
+    Dial { port: u16 },
     /// Marks that a queued job got its turn, then becomes the job
     #[command(hide = true)]
     JobStart {
@@ -272,6 +285,10 @@ fn run_cli(cli: Cli) -> Result<i32> {
             return Ok(0);
         }
         Cmd::Job { name, timeout } => return door::ask_main(name, std::time::Duration::from_secs(timeout.max(1))),
+        Cmd::Dial { port } => {
+            link::dial_main(port)?;
+            return Ok(0);
+        }
         Cmd::JobStart { started, cmd } => {
             use std::os::unix::process::CommandExt;
             std::fs::write(&started, "")?;
@@ -408,6 +425,12 @@ fn run_cli(cli: Cli) -> Result<i32> {
             }
             MergeCmd::Show { id } => pj(&f.submission(&id)?)?,
         },
+        Cmd::Link { ws, port, listen } => {
+            let root = f.root.clone();
+            drop(f);
+            link::link_main(&root, &ws, port, &listen)?;
+            return Ok(0);
+        }
         Cmd::Action(c) => match c {
             ActionCmd::Run { repo, name, rev, ws, force } => {
                 let src = match (rev, ws) {
@@ -493,7 +516,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
             let t = f.empty_trash();
             println!("removed {n} layer(s), {t} trash item(s)");
         }
-        Cmd::Daemon { .. } | Cmd::Holder { .. } | Cmd::InitProc { .. } | Cmd::Job { .. } | Cmd::JobStart { .. } => unreachable!(),
+        Cmd::Daemon { .. } | Cmd::Holder { .. } | Cmd::InitProc { .. } | Cmd::Job { .. } | Cmd::Dial { .. } | Cmd::JobStart { .. } => unreachable!(),
     }
     Ok(0)
 }

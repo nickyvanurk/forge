@@ -64,7 +64,7 @@ impl Forge {
         // Create or upgrade the schema once: the version is read again under the write lock, so
         // concurrent first opens cannot collide.
         let version = |c: &Connection| c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0));
-        if version(&db)? < 3 {
+        if version(&db)? < 4 {
             let tx = rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Immediate)?;
             let ver = version(&tx)?;
             if ver < 1 {
@@ -75,6 +75,12 @@ impl Forge {
             }
             if ver < 3 {
                 tx.execute_batch("ALTER TABLE cache_gens ADD COLUMN stamp TEXT NOT NULL DEFAULT ''; PRAGMA user_version = 3;")?;
+            }
+            if ver < 4 {
+                tx.execute_batch(
+                    "CREATE TABLE cache_variants(repo TEXT NOT NULL, cache TEXT NOT NULL, stamp TEXT NOT NULL, layers TEXT NOT NULL, used INTEGER NOT NULL, PRIMARY KEY(repo, cache, stamp));
+                     PRAGMA user_version = 4;",
+                )?;
             }
             tx.commit()?;
         }
@@ -187,7 +193,7 @@ impl Forge {
 
     fn referenced_layers(tx: &Connection) -> Result<std::collections::HashSet<String>> {
         let mut set = std::collections::HashSet::new();
-        for sql in ["SELECT layers FROM workspaces", "SELECT layers FROM bases", "SELECT layers FROM checkpoints", "SELECT layers FROM cache_gens"] {
+        for sql in ["SELECT layers FROM workspaces", "SELECT layers FROM bases", "SELECT layers FROM checkpoints", "SELECT layers FROM cache_gens", "SELECT layers FROM cache_variants"] {
             let mut st = tx.prepare(sql)?;
             for row in st.query_map([], |r| r.get::<_, String>(0))? {
                 let v: Vec<String> = serde_json::from_str(&row?).unwrap_or_default();

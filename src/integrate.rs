@@ -318,8 +318,12 @@ impl Forge {
             full.push_str(&format!("{GIT} checkout -q -f --detach {commit}\n"));
         }
         full.push_str(script);
+        let mut gens = match checkout {
+            Some((sub, commit)) => self.caches_for(repo, sub, commit)?,
+            None => self.caches_for(repo, &self.hub(repo), base)?,
+        };
         let caches = self.repo_cfg(repo)?.caches.into_iter().map(|c| {
-            let l = self.latest_cache_gens(repo).ok().and_then(|m| m.get(&c.name).cloned()).unwrap_or_default();
+            let l = gens.remove(&c.name).unwrap_or_default();
             (c, l, None)
         });
         let env = JobEnv { repo, lowers, upper: upper.clone(), sub_objects, caches: caches.collect(), limits: limits.clone(), net_host, timeout_secs: timeout, log: log.to_path_buf(), bare_workspace: false };
@@ -364,7 +368,11 @@ impl Forge {
                 let _ = f.trash(&f.sub_dir(sid));
             }
         };
-        let mut gens = self.latest_cache_gens(repo)?;
+        let mut gens = match &checkout {
+            Some((sid, c)) => self.caches_for(repo, &self.sub_dir(sid), c),
+            None => self.caches_for(repo, &self.hub(repo), &base),
+        }
+        .inspect_err(|_| cleanup(self))?;
         gens.retain(|n, _| !rc.caches.iter().any(|c| c.hint && &c.name == n));
         let mut h = Sha256::new();
         for part in [repo, name, &tree, &serde_json::to_string(&job)?, &serde_json::to_string(&self.cfg.sandbox)?, &serde_json::to_string(&rc.ro_binds)?, &serde_json::to_string(&rc.env)?, &self.toolchain_fingerprint(&rc.ro_binds), &serde_json::to_string(&gens)?] {
@@ -487,7 +495,7 @@ impl Forge {
             if inputs_only && c.when.is_empty() {
                 continue;
             }
-            let stamp = self.cache_stamp(repo, &c)?;
+            let stamp = self.cache_stamp(&self.hub(repo), &self.rev(repo, &self.default_branch(repo)?)?, &c)?;
             if !self.cache_due(repo, &c, &stamp)? || skip(&c.name, &stamp) {
                 continue;
             }
@@ -500,15 +508,14 @@ impl Forge {
     }
 
     /// What a cache's content was made from: its script, and its input files (or the commit).
-    fn cache_stamp(&self, repo: &str, c: &crate::config::CacheCfg) -> Result<String> {
-        let commit = self.rev(repo, &self.default_branch(repo)?)?;
+    fn cache_stamp(&self, objects: &Path, commit: &str, c: &crate::config::CacheCfg) -> Result<String> {
         let mut h = Sha256::new();
         h.update(serde_json::to_string(c)?);
         if c.when.is_empty() {
-            h.update(&commit);
+            h.update(commit);
         }
         for p in &c.when {
-            let id = git(&self.hub(repo)).args(["rev-parse", "--verify", "--quiet", "--end-of-options", &format!("{commit}:{p}")]).output()?;
+            let id = git(objects).args(["rev-parse", "--verify", "--quiet", "--end-of-options", &format!("{commit}:{p}")]).output()?;
             h.update(p);
             h.update([0]);
             h.update(&id.stdout);
@@ -523,6 +530,95 @@ impl Forge {
             Some((s, at)) => s != stamp && (!c.when.is_empty() || now() - at >= c.every_secs as i64),
             None => true,
         })
+    }
+
+    /// The cache layers for a job on `commit` (found in the repository `objects`): the newest
+    /// generation, or for a `branches` cache whose inputs differ there, a copy made from those.
+    fn caches_for(&self, repo: &str, objects: &Path, commit: &str) -> Result<std::collections::BTreeMap<String, Vec<String>>> {
+        let mut gens = self.latest_cache_gens(repo)?;
+        for c in self.repo_cfg(repo)?.caches.iter().filter(|c| c.branches && c.fill.is_some() && !c.when.is_empty()) {
+            let stamp = self.cache_stamp(objects, commit, c)?;
+            if let Some(l) = self.cache_with(repo, &c.name, &stamp)? {
+                gens.insert(c.name.clone(), l);
+            } else {
+                let l = self.cache_variant(repo, objects, commit, c, &stamp).with_context(|| format!("fill cache {} for changed {}", c.name, c.when.join(", ")))?;
+                gens.insert(c.name.clone(), l);
+            }
+        }
+        Ok(gens)
+    }
+
+    fn cache_with(&self, repo: &str, cache: &str, stamp: &str) -> Result<Option<Vec<String>>> {
+        self.db.execute("UPDATE cache_variants SET used=?4 WHERE repo=?1 AND cache=?2 AND stamp=?3", params![repo, cache, stamp, now_ms()])?;
+        let l: Option<String> = self
+            .db
+            .query_row(
+                "SELECT layers FROM (SELECT layers, gen FROM cache_gens WHERE repo=?1 AND cache=?2 AND stamp=?3 UNION ALL SELECT layers, -1 FROM cache_variants WHERE repo=?1 AND cache=?2 AND stamp=?3) ORDER BY gen DESC LIMIT 1",
+                params![repo, cache, stamp],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(l.map(|l| serde_json::from_str(&l)).transpose()?)
+    }
+
+    /// Fill a cache from the default branch with only the `when` files taken from `commit`: the
+    /// result depends on nothing else in it, so whoever has the same files can share it.
+    fn cache_variant(&self, repo: &str, objects: &Path, commit: &str, c: &crate::config::CacheCfg, stamp: &str) -> Result<Vec<String>> {
+        let _l = self.lock(&format!("cache-{repo}-{stamp}"))?;
+        if let Some(l) = self.cache_with(repo, &c.name, stamp)? {
+            return Ok(l);
+        }
+        self.check_reserve()?;
+        let rc = self.repo_cfg(repo)?;
+        let lowers = self.ensure_base(repo, &self.rev(repo, &self.default_branch(repo)?)?)?;
+        let upper = self.tmp_path();
+        let info = upper.join(".git/objects/info");
+        fs::create_dir_all(&info)?;
+        fs::write(info.join("alternates"), "/forge/hub/objects\n/forge/sub/objects\n")?;
+        let mut script = String::new();
+        for p in &c.when {
+            let q = format!("'{}'", p.replace('\'', "'\\''"));
+            script.push_str(&format!("rm -rf -- ./{q}\n"));
+            if git(objects).args(["cat-file", "-e", &format!("{commit}:{p}")]).output()?.status.success() {
+                script.push_str(&format!("{GIT} checkout -q {commit} -- {q}\n"));
+            }
+        }
+        script.push_str(c.fill.as_deref().unwrap_or_default());
+        let layer = self.new_layer("cache")?;
+        let latest = self.latest_cache_gens(repo)?;
+        let caches = rc.caches.iter().map(|o| if o.name == c.name { (o.clone(), vec![], Some(self.layer_dir(&layer))) } else { (o.clone(), latest.get(&o.name).cloned().unwrap_or_default(), None) }).collect();
+        let log = self.log_path(&format!("cache-{repo}-{}.log", new_id()));
+        let env = JobEnv {
+            repo,
+            lowers,
+            upper: upper.clone(),
+            sub_objects: Some(objects.join("objects")),
+            caches,
+            limits: rc.verify_limits.clone(),
+            net_host: c.net.as_deref() == Some("host"),
+            timeout_secs: 1800,
+            log: log.clone(),
+            bare_workspace: false,
+        };
+        let res = self.run_in_job(&env, &script);
+        let _ = self.trash(&upper);
+        if !matches!(res, Ok(0)) {
+            let _ = self.trash(&self.layer_dir(&layer));
+            bail!("{}; log: {}", res.map_or_else(|e| format!("{e:#}"), |code| format!("exit {code}")), log.display());
+        }
+        syncfs(&self.root)?;
+        let stack = vec![layer];
+        let tx = self.tx()?;
+        tx.execute("UPDATE layers SET state='ready' WHERE id=?1", [&stack[0]])?;
+        tx.execute("INSERT INTO cache_variants(repo, cache, stamp, layers, used) VALUES(?1,?2,?3,?4,?5)", params![repo, c.name, stamp, serde_json::to_string(&stack)?, now_ms()])?;
+        // The four used last stay; a running job holds its own lease on the layers it mounts.
+        tx.execute(
+            "DELETE FROM cache_variants WHERE repo=?1 AND cache=?2 AND stamp NOT IN (SELECT stamp FROM cache_variants WHERE repo=?1 AND cache=?2 ORDER BY used DESC LIMIT 4)",
+            params![repo, c.name],
+        )?;
+        tx.commit()?;
+        self.event("info", "", "cache.variant", &format!("{repo}: {} for changed {}", c.name, c.when.join(", ")));
+        Ok(stack)
     }
 
     /// Produce a generation of every cache, or of `only` one with the others as they are.
@@ -540,7 +636,7 @@ impl Forge {
         let commit = self.rev(repo, &rev)?;
         let stamp = match only {
             Some(c) => {
-                let s = self.cache_stamp(repo, c)?;
+                let s = self.cache_stamp(&self.hub(repo), &self.rev(repo, &self.default_branch(repo)?)?, c)?;
                 if !self.cache_due(repo, c, &s)? {
                     return Ok(vec![]); // someone else filled it while this waited for the lock
                 }

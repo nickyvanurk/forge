@@ -114,8 +114,19 @@ hint = true                      # only saves time: earlier job results stay val
 ```
 
 The daemon fills them; a merge first refills those whose `when` files changed. Running workspaces
-keep the generation they started with. A job always gets the newest, so a branch that changes
-`package-lock.json` itself is still checked against the packages of the default branch.
+keep the generation they started with, and a job gets the newest. With `branches = true`, work that
+changes the `when` files is checked against a copy filled from its own versions of them, shared by
+whoever has the same ones. That runs an install script an agent may have chosen, with the cache's
+`net`: leave it off if your workspaces must not reach the network.
+
+### Reach a server in a workspace
+
+```
+forge link agent-1 8000          # prints 127.0.0.1:<port>, serves until stopped
+```
+
+This works without giving the workspace a network. Two workspaces can use the same port, and the
+link ends when its workspace is destroyed. TCP only, so HTTP and WebSocket but not WebTransport.
 
 ### When something else merges
 
@@ -211,6 +222,7 @@ forge ws checkpoint-rm <ws> <name> | fork <ws> <name> <new>
 forge ws exec <ws> [-t] [-e K=V] [--cwd DIR] [--timeout SECS] -- <cmd>      -t gives it a terminal
 forge submit <ws> [--into branch] [--wait]      forge merge run|list|show
 forge action run <repo> <name> [--rev R | --ws W] [--force]     forge action link <key> <ws> --as <name>
+forge link <ws> <port> [--listen ADDR]   reach a server inside a workspace
 forge job [<name>]                 inside a workspace: ask for a job
 forge cache warm <repo> [--net] [--fresh] -- <script>
 forge status | events | metrics | doctor | gc | down
@@ -271,5 +283,6 @@ the daemon) is Prometheus text.
   on those.
 - **The verify gate is as strong as what it runs.** Put test and build definitions under
   `protected_paths`. Code merged to a protected branch defines later cache generations.
+- **A link is open to every program on this computer** that can reach the address it listens on.
 - Git LFS and submodules are not handled.
 - Agents cannot submit from inside a sandbox; the orchestrator calls `forge submit` on the host.
