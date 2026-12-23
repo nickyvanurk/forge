@@ -61,10 +61,19 @@ impl Forge {
         db.busy_timeout(std::time::Duration::from_secs(60))?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "FULL")?;
-        // Create the schema once, under a write lock, so concurrent first opens cannot collide.
-        let ver: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if ver == 0 {
-            db.execute_batch(&format!("BEGIN IMMEDIATE; {SCHEMA} PRAGMA user_version = 1; COMMIT;"))?;
+        // Create or upgrade the schema once: the version is read again under the write lock, so
+        // concurrent first opens cannot collide.
+        let version = |c: &Connection| c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0));
+        if version(&db)? < 2 {
+            let tx = rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Immediate)?;
+            let ver = version(&tx)?;
+            if ver < 1 {
+                tx.execute_batch(SCHEMA)?;
+            }
+            if ver < 2 {
+                tx.execute_batch("ALTER TABLE submissions ADD COLUMN onto TEXT NOT NULL DEFAULT ''; PRAGMA user_version = 2;")?;
+            }
+            tx.commit()?;
         }
         let cfg: GlobalConfig = config::load(&root.join("config.toml"))?;
         let tag: String = Sha256::digest(root.to_string_lossy().as_bytes()).iter().take(3).map(|b| format!("{b:02x}")).collect();

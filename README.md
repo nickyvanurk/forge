@@ -59,6 +59,29 @@ you are logged out, run `loginctl enable-linger`. `forge daemon` runs it in the 
 Workspaces do not depend on the daemon to keep running; it enforces disk quotas, repairs
 state after crashes, stops idle sandboxes and drains the merge queue.
 
+### When something else merges
+
+By default forge owns the merge: `submit` moves `main` in its hub. If your own repository should
+stay the only place where `main` moves (you review first, or have a merge queue already), put this
+in the repo's `repo.toml`:
+
+```toml
+merge = "external"
+```
+
+forge then follows your repository: every new workspace and every submission starts by fetching its
+branches, so there is nothing to sync. `submit` merges with your newest `main`, runs the verify
+steps on the result and leaves the finished merge commit in the hub without moving a branch:
+
+```
+forge --json submit agent-1 --wait            # state "ready", with merge_commit and onto
+git fetch ~/.local/share/forge/repos/engine/hub.git refs/forge/ready/<id>
+git update-ref refs/heads/main <merge_commit> <onto>     # or: git merge --ff-only FETCH_HEAD
+```
+
+`onto` is the commit the merge was verified on. If `main` has moved since, the last line refuses;
+submit again. Once forge sees the merge in your branch, the submission becomes `merged`.
+
 ## Running an agent
 
 Sandboxes start with no network, no credentials and none of your home directory, so an agent
@@ -85,7 +108,8 @@ Agents cannot read or change this file.
 
 ```toml
 net = "none"                       # or "host"
-ro_binds = ["~/.rustup:/opt/rustup", "~/.cargo/bin:/opt/cargo/bin"]
+ro_binds = ["~/.rustup:/opt/rustup", "~/.cargo/bin:/opt/cargo/bin"]   # may point into /workspace, for ignored files
+merge = "internal"                 # or "external": forge never moves a branch
 protected_paths = ["ci/", "Makefile"]   # submissions touching these are rejected
 
 [env]

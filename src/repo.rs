@@ -45,6 +45,9 @@ pub struct JobEnv<'a> {
     pub net_host: bool,
     pub timeout_secs: u64,
     pub log: PathBuf,
+    /// Builds the shared checkout itself: nothing is mounted inside /workspace, so the layer
+    /// holds exactly the commit.
+    pub bare_workspace: bool,
 }
 
 impl Forge {
@@ -90,9 +93,52 @@ impl Forge {
         Ok(())
     }
 
-    /// Fast-forward the hub's branches from the upstream source. Never forces.
+    /// Whether the source repository owns the branches (`merge = "external"`).
+    pub fn merges_externally(&self, name: &str) -> Result<bool> {
+        match self.repo_cfg(name)?.merge.as_str() {
+            "internal" => Ok(false),
+            "external" => Ok(true),
+            m => bail!("unknown merge mode {m:?} in repo.toml of {name} (use \"internal\" or \"external\")"),
+        }
+    }
+
+    /// With `merge = "external"`, make the hub's branches equal to the source's, whatever happened
+    /// there (new commits, rewritten or deleted branches), and settle submissions that landed.
+    /// Does nothing for a repo whose branches forge moves itself.
+    pub fn repo_follow(&self, name: &str) -> Result<()> {
+        self.require_repo(name)?;
+        if !self.merges_externally(name)? {
+            return Ok(());
+        }
+        let _l = Flock::exclusive_within(&self.root.join("sched").join(format!("follow-{name}.lock")), std::time::Duration::from_secs(900))?;
+        let hub = self.hub(name);
+        let source = fs::read_to_string(self.repo_dir(name).join("source"))?.trim().to_string();
+        // The operator's own environment (credentials), as for `repo add`; bounded, so a source
+        // that does not answer or asks for a password cannot hold up whoever waits here.
+        let mut c = Command::new("timeout");
+        c.args(["-k", "10", "300", "git", "-C"]).arg(&hub).args(["-c", "gc.auto=0", "fetch", "-q", "--no-tags", "--prune", &source, "+refs/heads/*:refs/heads/*"]);
+        run(c.env("GIT_TERMINAL_PROMPT", "0").stdin(std::process::Stdio::null())).with_context(|| format!("follow {source}"))?;
+        let ready: Vec<(String, String, String)> = {
+            let mut st = self.db.prepare("SELECT id, target, merge_commit FROM submissions WHERE repo=?1 AND state='ready'")?;
+            let v = st.query_map([name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<Vec<_>, _>>()?;
+            v
+        };
+        for (id, target, merge) in ready {
+            if git(&hub).args(["merge-base", "--is-ancestor", &merge, &format!("refs/heads/{target}")]).output()?.status.success() {
+                self.close_ready(name, &id, "merged")?;
+                self.event("info", "", "merge.landed", &format!("{id}: in {target} of the source at {}", &merge[..12]));
+            }
+        }
+        Ok(())
+    }
+
+    /// Bring the hub's branches up to date with the upstream source. Never drops work of forge's own.
     pub fn repo_sync(&self, name: &str) -> Result<String> {
         self.require_repo(name)?;
+        if self.merges_externally(name)? {
+            self.repo_follow(name)?;
+            return Ok("follows the source".into());
+        }
         let _l = self.lock(&format!("merge-{name}"))?;
         let source = fs::read_to_string(self.repo_dir(name).join("source"))?.trim().to_string();
         let out = Command::new("git").arg("-C").arg(self.hub(name)).args(["fetch", "--no-tags", &source, "refs/heads/*:refs/heads/*"]).output()?;
@@ -176,7 +222,10 @@ impl Forge {
             ro.push((s.clone(), "/forge/sub/objects".into()));
         }
         for b in self.cfg.sandbox.ro_binds.iter().chain(rc.ro_binds.iter()) {
-            ro.push(parse_bind(b)?);
+            let bind = parse_bind(b)?;
+            if !(env.bare_workspace && Path::new(&bind.1).starts_with("/workspace")) {
+                ro.push(bind);
+            }
         }
         let rw = vec![(scratch.join("home"), "/home/agent".to_string()), (scratch.join("tmp"), "/tmp".to_string())];
         let spec = Spec {
@@ -253,6 +302,7 @@ impl Forge {
             net_host: false,
             timeout_secs: 3600,
             log: log.clone(),
+            bare_workspace: true,
         };
         let code = self.run_in_job(&env, &script)?;
         if code != 0 {

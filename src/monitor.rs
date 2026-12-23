@@ -341,7 +341,7 @@ impl Forge {
         if n > 0 {
             done.push(format!("dropped {n} old event(s)"));
         }
-        let n = self.db.execute("DELETE FROM submissions WHERE state NOT IN ('queued','verifying') AND updated < ?1", [now() - 90 * 86400])?;
+        let n = self.db.execute("DELETE FROM submissions WHERE state NOT IN ('queued','verifying','ready') AND updated < ?1", [now() - 90 * 86400])?;
         if n > 0 {
             done.push(format!("dropped {n} submission record(s) older than 90 days"));
         }
@@ -407,7 +407,7 @@ impl Forge {
         let q = |sql: &str| -> u64 { self.db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0) as u64 };
         o.push_str(&format!("forge_layers {}\n", q("SELECT count(*) FROM layers")));
         o.push_str(&format!("forge_bases {}\n", q("SELECT count(*) FROM bases")));
-        for st in ["queued", "verifying", "merged", "conflict", "rejected", "error"] {
+        for st in ["queued", "verifying", "ready", "merged", "conflict", "rejected", "error"] {
             o.push_str(&format!("forge_submissions{{state=\"{st}\"}} {}\n", q(&format!("SELECT count(*) FROM submissions WHERE state='{st}'"))));
         }
         o.push_str(&format!("forge_action_runs_total {}\n", q("SELECT coalesce(sum(runs),0) FROM actions")));

@@ -105,6 +105,7 @@ impl Forge {
             bail!("invalid workspace name {:?} (letters, digits, . _ - only)", o.name);
         }
         self.check_reserve()?;
+        self.repo_follow(&o.repo)?;
         let rev = match &o.rev {
             Some(r) => r.clone(),
             None => self.default_branch(&o.repo)?,

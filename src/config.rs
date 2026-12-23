@@ -155,6 +155,10 @@ pub struct RepoConfig {
     pub net: String,
     #[serde(rename = "cache")]
     pub caches: Vec<CacheCfg>,
+    /// "internal" (default): forge moves its own branch when a submission passes. "external": the
+    /// source repository owns the branches. forge follows them, hands over a verified merge commit
+    /// and never moves a branch itself.
+    pub merge: String,
     /// Paths (files, or directories ending in "/") that no submission may change: the build
     /// and test definitions the verification gate relies on belong here.
     pub protected_paths: Vec<String>,
@@ -174,6 +178,7 @@ impl Default for RepoConfig {
             env: BTreeMap::new(),
             net: "none".into(),
             caches: vec![],
+            merge: "internal".into(),
             protected_paths: vec![],
             verify: vec![],
             verify_timeout_secs: 3600,

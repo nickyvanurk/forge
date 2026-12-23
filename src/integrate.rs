@@ -5,6 +5,8 @@
 //! git *inside the sandbox* to write a bundle, then imports that bundle on the host into a
 //! per-submission quarantine repository with full object checking. Protected branches move
 //! only by compare-and-swap after the merge result passed verification in a clean sandbox.
+//! With `merge = "external"` forge stops one step earlier: the verified merge commit waits in the
+//! hub at `refs/forge/ready/<id>` for whoever owns the source repository to land it.
 use crate::config::{JobCfg, Limits};
 use crate::initproc;
 use crate::repo::{JobEnv, GIT};
@@ -32,6 +34,9 @@ pub struct Submission {
     pub state: String,
     pub detail: String,
     pub merge_commit: String,
+    /// The target commit the merge was computed on and verified against. Land the merge only
+    /// while the target still points here; otherwise submit again.
+    pub onto: String,
     pub created: i64,
 }
 
@@ -135,8 +140,8 @@ impl Forge {
 
     pub fn submission(&self, id: &str) -> Result<Submission> {
         self.db
-            .query_row("SELECT id, ws_name, repo, target, head, state, detail, merge_commit, created FROM submissions WHERE id=?1", [id], |r| {
-                Ok(Submission { id: r.get(0)?, ws_name: r.get(1)?, repo: r.get(2)?, target: r.get(3)?, head: r.get(4)?, state: r.get(5)?, detail: r.get(6)?, merge_commit: r.get(7)?, created: r.get(8)? })
+            .query_row("SELECT id, ws_name, repo, target, head, state, detail, merge_commit, onto, created FROM submissions WHERE id=?1", [id], |r| {
+                Ok(Submission { id: r.get(0)?, ws_name: r.get(1)?, repo: r.get(2)?, target: r.get(3)?, head: r.get(4)?, state: r.get(5)?, detail: r.get(6)?, merge_commit: r.get(7)?, onto: r.get(8)?, created: r.get(9)? })
             })
             .optional()?
             .ok_or_else(|| anyhow!("no submission {id:?}"))
@@ -150,6 +155,17 @@ impl Forge {
 
     fn sub_state(&self, id: &str, state: &str, detail: &str, merge: &str) -> Result<()> {
         self.db.execute("UPDATE submissions SET state=?2, detail=?3, merge_commit=?4, updated=?5 WHERE id=?1", params![id, state, detail, merge, now()])?;
+        Ok(())
+    }
+
+    pub fn ready_ref(id: &str) -> String {
+        format!("refs/forge/ready/{id}")
+    }
+
+    /// End a submission that waited in the hub, and let its merge commit go.
+    pub fn close_ready(&self, repo: &str, id: &str, state: &str) -> Result<()> {
+        self.db.execute("UPDATE submissions SET state=?2, updated=?3 WHERE id=?1 AND state='ready'", params![id, state, now()])?;
+        run(git(&self.hub(repo)).args(["update-ref", "-d", &Self::ready_ref(id)]))?;
         Ok(())
     }
 
@@ -181,6 +197,7 @@ impl Forge {
             bail!("quarantine for submission is missing");
         }
         let rc = self.repo_cfg(&s.repo)?;
+        self.repo_follow(&s.repo)?;
         for _attempt in 0..5 {
             let tip = run_out(git(&hub).args(["rev-parse", "--verify", &format!("refs/heads/{}", s.target)]))?;
             let is_anc = |a: &str, b: &str| git(&sub).args(["merge-base", "--is-ancestor", a, b]).output().map(|o| o.status.success()).unwrap_or(false);
@@ -234,6 +251,22 @@ impl Forge {
                     return self.sub_state(id, "rejected", &format!("verification failed ({why}); log: {}", log.display()), "");
                 }
             }
+            if self.merges_externally(&s.repo)? {
+                run(git(&hub).args(["fetch", "-q", "--no-tags"]).arg(&sub).arg(format!("+refs/sub/merge:{}", Self::ready_ref(id))))?;
+                failpoint("merge-before-ready");
+                self.db.execute("UPDATE submissions SET state='ready', detail='', merge_commit=?2, onto=?3, updated=?4 WHERE id=?1", params![id, merge, tip, now()])?;
+                self.event("info", "", "merge.ready", &format!("{id}: {} -> {} at {}", s.ws_name, s.target, &merge[..12]));
+                // A workspace has one result per target: its newest replaces the ones before it.
+                let older: Vec<String> = {
+                    let mut st = self.db.prepare("SELECT o.id FROM submissions o, submissions n WHERE n.id=?1 AND o.ws=n.ws AND o.target=n.target AND o.state='ready' AND o.id<>n.id")?;
+                    let v = st.query_map([id], |r| r.get(0))?.collect::<Result<_, _>>()?;
+                    v
+                };
+                for o in older {
+                    self.close_ready(&s.repo, &o, "superseded")?;
+                }
+                return Ok(());
+            }
             // Land: copy the verified objects into the hub, then move the branch only if it
             // still points where the merge was computed from.
             run(git(&hub).args(["fetch", "-q", "--no-tags"]).arg(&sub).arg(format!("refs/sub/merge:refs/forge/landed/{id}")))?;
@@ -284,7 +317,7 @@ impl Forge {
             let l = self.latest_cache_gens(repo).ok().and_then(|m| m.get(&c.name).cloned()).unwrap_or_default();
             (c, l, None)
         });
-        let env = JobEnv { repo, lowers, upper: upper.clone(), sub_objects, caches: caches.collect(), limits: limits.clone(), net_host, timeout_secs: timeout, log: log.to_path_buf() };
+        let env = JobEnv { repo, lowers, upper: upper.clone(), sub_objects, caches: caches.collect(), limits: limits.clone(), net_host, timeout_secs: timeout, log: log.to_path_buf(), bare_workspace: false };
         let res = self.run_in_job(&env, &full);
         if keep_upper.is_none() || res.is_err() {
             let _ = self.trash(&upper);
@@ -306,6 +339,7 @@ impl Forge {
         let job: JobCfg = rc.actions.get(name).cloned().ok_or_else(|| anyhow!("repo {repo} has no action {name:?}"))?;
         let (base, checkout, tree) = match &src {
             Source::Rev(r) => {
+                self.repo_follow(repo)?;
                 let c = self.rev(repo, r)?;
                 let t = run_out(git(&self.hub(repo)).args(["rev-parse", &format!("{c}^{{tree}}")]))?;
                 (c, None, t)
@@ -438,6 +472,7 @@ impl Forge {
             bail!("repo {repo} defines no caches");
         }
         let _l = self.lock(&format!("cache-{repo}"))?;
+        self.repo_follow(repo)?;
         let rev = match rev {
             Some(r) => r.to_string(),
             None => self.default_branch(repo)?,
@@ -458,7 +493,7 @@ impl Forge {
         }
         let log = self.log_path(&format!("cache-{repo}-{}.log", new_id()));
         let upper = self.tmp_path();
-        let env = JobEnv { repo, lowers, upper: upper.clone(), sub_objects: None, caches, limits: Limits::default(), net_host, timeout_secs: 7200, log: log.clone() };
+        let env = JobEnv { repo, lowers, upper: upper.clone(), sub_objects: None, caches, limits: Limits::default(), net_host, timeout_secs: 7200, log: log.clone(), bare_workspace: false };
         let res = self.run_in_job(&env, script);
         let _ = self.trash(&upper);
         let code = res?;

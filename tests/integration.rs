@@ -1,6 +1,6 @@
 //! Merge queue, verification gate, deduplicated actions, shared caches.
 mod common;
-use common::T;
+use common::{git, T};
 use std::sync::Arc;
 
 #[test]
@@ -158,4 +158,92 @@ fn shared_caches_are_read_only_to_agents() {
     t.ok(&["gc"]);
     t.doctor();
     assert_eq!(t.sh_ok("b", "cat ~/.cache/deps/pkg"), "dep-v1");
+}
+
+#[test]
+fn an_external_repo_gets_verified_merges_and_keeps_its_own_branches() {
+    let t = T::new("int-external");
+    t.set_repo_cfg("merge = \"external\"\n[[verify]]\nname = \"no-bad-marker\"\nrun = \"! grep -rq BROKEN lib\"\n");
+    let submit = |ws: &str| -> serde_json::Value { serde_json::from_slice(&t.run(&["--json", "submit", ws, "--wait"]).stdout).unwrap() };
+    let state = |id: &str| -> String { serde_json::from_str::<serde_json::Value>(&t.ok(&["merge", "show", id])).unwrap()["state"].as_str().unwrap().into() };
+    let main = || git(&t.src, &["rev-parse", "main"]);
+    let land = |s: &serde_json::Value| {
+        let id = s["id"].as_str().unwrap();
+        git(&t.src, &["fetch", "-q", t.root.join("repos/r/hub.git").to_str().unwrap(), &format!("refs/forge/ready/{id}")]);
+        assert_eq!(git(&t.src, &["rev-parse", "FETCH_HEAD"]), s["merge_commit"].as_str().unwrap());
+        git(&t.src, &["merge", "-q", "--ff-only", "FETCH_HEAD"]);
+    };
+    for w in ["a", "b", "bad"] {
+        t.create(w);
+    }
+    t.sh_ok("a", "echo from-a >> lib/f1.txt && git commit -qam a");
+    t.sh_ok("b", "echo from-b >> lib/f2.txt && git commit -qam b");
+    t.sh_ok("bad", "echo BROKEN >> lib/f3.txt && git commit -qam bad");
+
+    // The source moves on by itself; a submission is merged with, and verified on, what is there now.
+    std::fs::write(t.src.join("lib/f4.txt"), "from-source\n").unwrap();
+    git(&t.src, &["commit", "-qam", "source"]);
+    let m0 = main();
+    let first = submit("a");
+    assert_eq!((first["state"].as_str(), first["onto"].as_str()), (Some("ready"), Some(m0.as_str())));
+    assert_eq!((main(), t.hub(&["rev-parse", "main"])), (m0.clone(), m0.clone()), "forge moved a branch it does not own");
+
+    // Submitting again replaces the result that was waiting.
+    t.sh_ok("a", "echo more >> lib/f1.txt && git commit -qam a2");
+    let second = submit("a");
+    assert_eq!(state(first["id"].as_str().unwrap()), "superseded");
+    assert_eq!(t.hub(&["for-each-ref", "--format=%(refname)", "refs/forge/ready"]), format!("refs/forge/ready/{}", second["id"].as_str().unwrap()));
+    land(&second);
+
+    // A new workspace starts from the source's newest commit without being told to sync.
+    t.create("c");
+    assert_eq!(t.sh_ok("c", "tail -1 lib/f1.txt; cat lib/f4.txt"), "more\nfrom-source");
+    assert_eq!(state(second["id"].as_str().unwrap()), "merged");
+    assert_eq!(t.hub(&["for-each-ref", "refs/forge/ready"]), "");
+
+    let b = submit("b");
+    assert_eq!(b["onto"].as_str().unwrap(), main());
+    land(&b);
+    assert_eq!(git(&t.src, &["show", "main:lib/f1.txt"]).lines().last(), Some("more"));
+    assert_eq!(git(&t.src, &["show", "main:lib/f2.txt"]).lines().last(), Some("from-b"));
+    assert_eq!(submit("bad")["state"], "rejected");
+
+    // Rewritten and deleted branches in the source are followed too.
+    git(&t.src, &["branch", "gone"]);
+    t.ok(&["repo", "sync", "r"]);
+    git(&t.src, &["branch", "-D", "gone"]);
+    git(&t.src, &["commit", "-q", "--amend", "-m", "rewritten"]);
+    t.create("d");
+    assert_eq!(t.sh_ok("d", "git rev-parse HEAD"), main());
+    assert_eq!(t.hub(&["branch", "--list", "gone"]), "");
+}
+
+#[test]
+fn an_interrupted_external_merge_is_finished() {
+    let t = T::new("int-external-crash");
+    t.set_repo_cfg("merge = \"external\"\n");
+    t.create("a");
+    t.sh_ok("a", "echo x >> lib/f1.txt && git commit -qam a");
+    t.crash("merge-before-ready", &["submit", "a", "--wait"]);
+    t.doctor();
+    t.ok(&["merge", "run", "r"]);
+    assert!(t.ok(&["merge", "list"]).contains("\tready\t"));
+}
+
+#[test]
+fn host_files_can_be_mounted_inside_the_workspace() {
+    let t = T::new("int-binds");
+    let host = t.root.parent().unwrap().join("asset");
+    std::fs::write(&host, "baked\n").unwrap();
+    t.set_repo_cfg(&format!("ro_binds = [\"{}:/workspace/build/asset\"]\n", host.display()));
+    t.create("a");
+    // A second base is built by moving the first one, which cleans everything git does not know.
+    std::fs::write(t.src.join("lib/f1.txt"), "two\n").unwrap();
+    git(&t.src, &["commit", "-qam", "two"]);
+    t.ok(&["repo", "sync", "r"]);
+    t.create("b");
+    for w in ["a", "b"] {
+        assert_eq!(t.sh_ok(w, "cat build/asset; git status --porcelain | wc -l"), "baked\n0");
+        assert_ne!(t.sh(w, "echo x > build/asset").0, 0);
+    }
 }

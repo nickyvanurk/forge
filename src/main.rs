@@ -102,7 +102,7 @@ enum Cmd {
 enum RepoCmd {
     /// Import a repository (local path or URL) as a new hub
     Add { name: String, source: String },
-    /// Fast-forward the hub's branches from its source
+    /// Bring the hub's branches up to date with its source
     Sync { name: String },
     List,
     /// Drop base images no workspace uses, keeping the newest N
@@ -363,7 +363,10 @@ fn run_cli(cli: Cli) -> Result<i32> {
                         } else {
                             println!("{}: {} {}{}", s.id, s.state, s.detail, if s.merge_commit.is_empty() { String::new() } else { format!(" -> {}", &s.merge_commit[..12]) });
                         }
-                        return Ok(if s.state == "merged" { 0 } else { 2 });
+                        if s.state == "ready" && !json {
+                            println!("get it with: git fetch {} {}", f.hub(&repo).display(), Forge::ready_ref(&s.id));
+                        }
+                        return Ok(if s.state == "merged" || s.state == "ready" { 0 } else { 2 });
                     }
                     std::thread::sleep(std::time::Duration::from_millis(200));
                 }
