@@ -286,3 +286,7 @@ the daemon) is Prometheus text.
 - **A link is open to every program on this computer** that can reach the address it listens on.
 - Git LFS and submodules are not handled.
 - Agents cannot submit from inside a sandbox; the orchestrator calls `forge submit` on the host.
+
+## License
+
+[MIT](LICENSE)

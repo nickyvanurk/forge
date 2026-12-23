@@ -3,6 +3,7 @@ name = "forge"
 version = "0.1.0"
 edition = "2021"
 description = "Isolated copy-on-write workspaces for fleets of autonomous coding agents"
+license = "MIT"
 
 [[bin]]
 name = "forge"
